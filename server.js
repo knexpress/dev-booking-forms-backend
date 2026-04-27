@@ -11,6 +11,7 @@ import cors from 'cors'
 import { MongoClient } from 'mongodb'
 import dotenv from 'dotenv'
 import { format } from 'util'
+import sharp from 'sharp'
 // EID verification removed - OpenAI integration no longer used
 // import { processEmiratesID } from './services/longcat-ocr.js'
 import { generateOTP, sendOTP, getOTPExpiry, isOTPExpired, getOTPConfig } from './services/otp-service.js'
@@ -184,6 +185,40 @@ function validateAWBFormat(awb, service) {
     : /^AE[A-Z]{2}[0-9]{3}[A-Z]{2}[A-Z0-9]{8}$/
   
   return awbRegex.test(awb)
+}
+
+/**
+ * Compress a base64 image before saving to database.
+ * Returns original image if compression fails.
+ */
+async function compressBase64Image(base64Image, { maxWidth = 1400, quality = 70 } = {}) {
+  if (!base64Image || typeof base64Image !== 'string' || !base64Image.startsWith('data:image/')) {
+    return base64Image
+  }
+
+  try {
+    const [, mimeType = 'image/jpeg', base64Payload = ''] =
+      base64Image.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/) || []
+
+    if (!base64Payload) {
+      return base64Image
+    }
+
+    const inputBuffer = Buffer.from(base64Payload, 'base64')
+    const compressedBuffer = await sharp(inputBuffer)
+      .rotate()
+      .resize({ width: maxWidth, withoutEnlargement: true })
+      .jpeg({ quality, mozjpeg: true })
+      .toBuffer()
+
+    const compressedBase64 = `data:image/jpeg;base64,${compressedBuffer.toString('base64')}`
+
+    // Keep original if compression did not reduce payload size.
+    return compressedBase64.length < base64Image.length ? compressedBase64 : base64Image
+  } catch (error) {
+    console.error(`⚠️ Image compression skipped: ${error.message}`)
+    return base64Image
+  }
 }
 
 /**
@@ -1274,6 +1309,16 @@ app.post('/api/bookings', async (req, res) => {
       })
     }
 
+    // Second-pass compression on backend before database insert.
+    const compressedEidFrontImage = await compressBase64Image(bookingData.eidFrontImage, { maxWidth: 1400, quality: 70 })
+    const compressedEidBackImage = await compressBase64Image(bookingData.eidBackImage, { maxWidth: 1400, quality: 70 })
+    const compressedPhilippinesIdFront = await compressBase64Image(bookingData.philippinesIdFront, { maxWidth: 1400, quality: 70 })
+    const compressedPhilippinesIdBack = await compressBase64Image(bookingData.philippinesIdBack, { maxWidth: 1400, quality: 70 })
+    const compressedCustomerImage = await compressBase64Image(bookingData.customerImage, { maxWidth: 1200, quality: 68 })
+    const compressedCustomerImages = await Promise.all(
+      (bookingData.customerImages || []).map((img) => compressBase64Image(img, { maxWidth: 1200, quality: 68 }))
+    )
+
     // Prepare booking document with all detailed fields
     const bookingDocument = {
       referenceNumber: referenceNumber,
@@ -1352,18 +1397,20 @@ app.post('/api/bookings', async (req, res) => {
       // Identity Verification Documents
       identityDocuments: {
         // UAE EID documents (for UAE routes)
-        eidFrontImage: bookingData.eidFrontImage || null,
-        eidBackImage: bookingData.eidBackImage || null,
+        eidFrontImage: compressedEidFrontImage || null,
+        eidBackImage: compressedEidBackImage || null,
         // EID Name fields (for verification) - store the names used for verification
         ...(eidFirstName && { eidFrontImageFirstName: eidFirstName }),
         ...(eidLastName && { eidFrontImageLastName: eidLastName }),
         // Philippines ID documents (accepted for both UAE to PH and PH to UAE routes)
         // Only include if they have values (MongoDB omits null fields)
-        ...(bookingData.philippinesIdFront && { philippinesIdFront: bookingData.philippinesIdFront }),
-        ...(bookingData.philippinesIdBack && { philippinesIdBack: bookingData.philippinesIdBack }),
+        ...(compressedPhilippinesIdFront && { philippinesIdFront: compressedPhilippinesIdFront }),
+        ...(compressedPhilippinesIdBack && { philippinesIdBack: compressedPhilippinesIdBack }),
         // Customer face images
-        customerImage: bookingData.customerImage || null, // Single image for backward compatibility
-        customerImages: bookingData.customerImages || (bookingData.customerImage ? [bookingData.customerImage] : []) // All face images
+        customerImage: compressedCustomerImage || null, // Single image for backward compatibility
+        customerImages: compressedCustomerImages.length > 0
+          ? compressedCustomerImages
+          : (compressedCustomerImage ? [compressedCustomerImage] : []) // All face images
       },
       
       // EID Verification Results
